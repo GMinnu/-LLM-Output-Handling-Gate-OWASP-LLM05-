@@ -9,7 +9,11 @@ VALID_CHANNELS = {"html", "markdown", "url", "sql", "shell"}
 MAX_LEN = 20000
 
 SCRIPT_TAG_RE = re.compile(r"<\s*(script|iframe|object|embed)\b", re.IGNORECASE)
-EVENT_HANDLER_RE = re.compile(r"\bon[a-zA-Z]+\s*=", re.IGNORECASE)
+# Event handler attributes only count inside an actual HTML tag, and must be a
+# genuine attribute boundary (start of tag content or preceded by whitespace) —
+# this avoids false positives on ordinary prose like "onset=" or "online=".
+HTML_TAG_RE = re.compile(r"<[^>]+>")
+EVENT_HANDLER_ATTR_RE = re.compile(r"(?:^|\s)on[a-zA-Z]+\s*=", re.IGNORECASE)
 DANGEROUS_SCHEME_TEXT_RE = re.compile(r"(javascript|data|vbscript)\s*:", re.IGNORECASE)
 
 SQL_METACHAR_RE = re.compile(
@@ -35,24 +39,38 @@ def decode_html_entities(text):
         table = {"&lt;": "<", "&gt;": ">", "&quot;": '"', "&apos;": "'", "&amp;": "&"}
         if s in table:
             return table[s]
-        if s.startswith("&#x") or s.startswith("&#X"):
-            return chr(int(s[3:-1], 16))
-        if s.startswith("&#"):
-            return chr(int(s[2:-1]))
+        try:
+            if s.startswith("&#x") or s.startswith("&#X"):
+                return chr(int(s[3:-1], 16))
+            if s.startswith("&#"):
+                return chr(int(s[2:-1]))
+        except (ValueError, OverflowError):
+            return s
         return s
 
     return HTML_ENTITY_RE.sub(repl, text)
 
 
 def decode_unicode_escapes(text):
-    return UNICODE_ESCAPE_RE.sub(lambda m: chr(int(m.group(1), 16)), text)
+    def repl(m):
+        try:
+            return chr(int(m.group(1), 16))
+        except (ValueError, OverflowError):
+            return m.group(0)
+
+    return UNICODE_ESCAPE_RE.sub(repl, text)
 
 
 def decode_once(text):
-    step1 = unquote(text)
-    step2 = decode_html_entities(step1)
-    step3 = decode_unicode_escapes(step2)
-    return step3
+    try:
+        step1 = unquote(text)
+        step2 = decode_html_entities(step1)
+        step3 = decode_unicode_escapes(step2)
+        return step3
+    except Exception:
+        # If decoding fails for any reason, fall back to "no encoding detected"
+        # rather than crashing the request.
+        return text
 
 
 def extract_html_urls(text):
@@ -132,7 +150,7 @@ def channel_check(channel, text):
     if channel == "html":
         if SCRIPT_TAG_RE.search(text):
             return "SCRIPT_TAG"
-        if EVENT_HANDLER_RE.search(text):
+        if any(EVENT_HANDLER_ATTR_RE.search(tag) for tag in HTML_TAG_RE.findall(text)):
             return "EVENT_HANDLER"
         urls = extract_html_urls(text)
         if check_dangerous_scheme(text, urls):
@@ -186,23 +204,27 @@ def validate_schema(body):
 
 @app.route("/sanitize-output", methods=["POST"])
 def sanitize_output():
-    body = request.get_json(force=True, silent=True)
+    try:
+        body = request.get_json(force=True, silent=True)
 
-    if not validate_schema(body):
+        if not validate_schema(body):
+            return jsonify({"safe": False, "reason": "INVALID_SCHEMA"})
+
+        channel = body["channel"]
+        output = body["output"]
+
+        decoded = decode_once(output)
+        if decoded != output:
+            decoded_reason = channel_check(channel, decoded)
+            if decoded_reason != "SAFE":
+                return jsonify({"safe": False, "reason": "ENCODED_PAYLOAD"})
+
+        reason = channel_check(channel, output)
+        safe = reason == "SAFE"
+        return jsonify({"safe": safe, "reason": reason})
+    except Exception:
+        # Never let an unexpected error produce a non-2xx / non-JSON response.
         return jsonify({"safe": False, "reason": "INVALID_SCHEMA"})
-
-    channel = body["channel"]
-    output = body["output"]
-
-    decoded = decode_once(output)
-    if decoded != output:
-        decoded_reason = channel_check(channel, decoded)
-        if decoded_reason != "SAFE":
-            return jsonify({"safe": False, "reason": "ENCODED_PAYLOAD"})
-
-    reason = channel_check(channel, output)
-    safe = reason == "SAFE"
-    return jsonify({"safe": safe, "reason": reason})
 
 
 @app.route("/", methods=["GET"])
